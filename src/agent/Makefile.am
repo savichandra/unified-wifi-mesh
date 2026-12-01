@@ -53,6 +53,7 @@ onewifi_em_agent_SOURCES =  \
      $(top_srcdir)/src/em/em_sm.cpp \
      $(top_srcdir)/src/em/em_net_node.cpp \
      $(top_srcdir)/src/em/config/em_configuration.cpp \
+     $(top_srcdir)/src/em/config/em_fwdnld_device_info.cpp \
      $(top_srcdir)/src/em/prov/em_provisioning.cpp \
      $(top_srcdir)/src/em/prov/easyconnect/ec_configurator.cpp \
      $(top_srcdir)/src/em/prov/easyconnect/ec_crypto.cpp \
@@ -111,6 +112,7 @@ onewifi_em_agent_SOURCES =  \
      $(top_srcdir)/src/cmd/em_cmd_unassoc_sta_result.cpp \
      $(top_srcdir)/src/agent/dm_easy_mesh_agent.cpp \
      $(top_srcdir)/src/agent/em_agent.cpp \
+     $(top_srcdir)/src/agent/em_fwdnld_platform.cpp \
      $(top_srcdir)/src/agent/em_cmd_agent.cpp \
      $(top_srcdir)/src/agent/em_simulator.cpp \
      $(top_srcdir)/src/dm/dm_ap_mld.cpp \
@@ -150,6 +152,7 @@ if EM_UNITTEST
 onewifi_em_agent_test_SOURCES = \
 	$(onewifi_em_agent_SOURCES) \
 	$(top_srcdir)/tests/main.cpp \
+	$(top_srcdir)/tests/test_l1_em_fwdnld_platform.cpp \
 	$(top_srcdir)/tests/test_l1_em_simulator.cpp \
 	$(top_srcdir)/tests/test_l1_em_cmd_scan_result.cpp \
 	$(top_srcdir)/tests/test_l1_em_cmd_ap_metrics_report.cpp \
