@@ -23,6 +23,38 @@
 #include "em_crypto.h"
 #include "dm_easy_mesh.h"
 #include "ec_manager.h"
+#include "em_fwdnld_input.h"
+
+// Provisional Comcast protocol OUI allocation. Confirm with the OUI owner.
+constexpr uint16_t EM_FWDNLD_SERVICE_REQUEST_SUBTYPE = 0xf102;
+constexpr uint16_t EM_FWDNLD_SERVICE_RESPONSE_SUBTYPE = 0xf103;
+constexpr uint16_t EM_FWDNLD_LAYER3_PATH_REQUEST_SUBTYPE = 0xf104;
+constexpr uint16_t EM_FWDNLD_LAYER3_PATH_RESPONSE_SUBTYPE = 0xf105;
+constexpr size_t EM_FWDNLD_PATH_RESPONSE_PAYLOAD_SIZE = 3;
+constexpr size_t EM_FWDNLD_PATH_RESPONSE_FRAME_SIZE = 53;
+constexpr uint8_t EM_FWDNLD_PATH_VERSION = 1;
+constexpr uint8_t EM_FWDNLD_SERVICE_VERSION = 2;
+constexpr size_t EM_FWDNLD_SERVICE_COMMON_VALUE_SIZE = 22;
+constexpr size_t EM_FWDNLD_SERVICE_RESPONSE_VALUE_SIZE = 23;
+constexpr size_t EM_FWDNLD_SERVICE_RESPONSE_FRAME_SIZE = 51;
+constexpr size_t EM_FWDNLD_SERVICE_MAX_FRAME_SIZE = 51 + EM_FWDNLD_VERSION_MAX_LEN;
+// Original MID (2), three u8 string lengths, URL length (2), algorithm,
+// file size (4), retry count and activation flag. Digest length is implicit.
+constexpr size_t EM_FWDNLD_PATH_FIXED_PAYLOAD_SIZE = 2 + 3 + 2 + 1 + 4 + 1 + 1;
+constexpr size_t EM_FWDNLD_PATH_MAX_PAYLOAD_SIZE = EM_FWDNLD_PATH_FIXED_PAYLOAD_SIZE +
+    EM_FWDNLD_REQUEST_ID_MAX_LEN + EM_FWDNLD_VERSION_MAX_LEN + EM_FWDNLD_IMAGE_NAME_MAX_LEN +
+    EM_FWDNLD_URL_MAX_LEN + EM_FWDNLD_CHECKSUM_MAX_LEN;
+constexpr size_t EM_FWDNLD_PATH_MAX_FRAME_SIZE = EM_FWDNLD_SERVICE_RESPONSE_FRAME_SIZE - 1 +
+    EM_FWDNLD_PATH_MAX_PAYLOAD_SIZE;
+constexpr size_t EM_FWDNLD_PATH_ETH_FRAME_LIMIT = 1514; // No FCS or VLAN header.
+
+enum class em_fwdnld_encode_result_t {
+    success, invalid_input, insufficient_capacity
+};
+
+enum class em_fwdnld_send_result_t {
+    sent, invalid_input, transport_unavailable, transport_failed
+};
 
 class em_cmd_t;
 class em_mgr_t;
@@ -242,7 +274,10 @@ class em_configuration_t {
 	 * enclosing TLV header, i.e. three bytes fewer than that for the value written here.
 	 */
 	int create_airties_device_info_tlv(unsigned char *buff, size_t buff_sz);
-    
+
+        /** Decode a firmware vendor TLV into a temporary M1-local record. */
+        bool handle_fwdnld_device_info_tlv(const unsigned char *buff, unsigned int len, em_fwdnld_device_info_t &info);
+
 	/**!
 	 * @brief Creates a client association event TLV.
 	 *
@@ -1036,6 +1071,16 @@ class em_configuration_t {
 	 */
 	int handle_airties_device_info_tlv(unsigned char *buff, unsigned int len);
 
+        /** Encode the optional firmware vendor TLV value from an owned identity snapshot. */
+        size_t create_fwdnld_device_info_tlv(const em_fwdnld_identity_t &identity, unsigned char *buff, size_t buff_sz);
+
+        em_fwdnld_send_result_t send_fwdnld_service_msg(
+            const em_fwdnld_al_mac_t &peer, const em_fwdnld_transaction_id_t &transaction,
+            uint16_t message_id, std::string_view target_version,
+            em_fwdnld_service_status_t status, bool response,
+            const em_fwdnld_request_t *path = nullptr, uint16_t service_mid = 0,
+            const em_fwdnld_path_status_t *path_status = nullptr);
+
 	/**!
 	 * @brief Handles the vendor specific TLVs.
 	 *
@@ -1060,7 +1105,7 @@ class em_configuration_t {
 	 *
 	 * @returns The length of the created M1 message.
 	 */
-	unsigned short create_m1_msg(unsigned char *buff);
+	unsigned short create_m1_msg(unsigned char *buff, const em_fwdnld_identity_t *identity = nullptr);
     
 	/**!
 	 * @brief Creates an M2 message based on the provided buffer and haul type.
@@ -1750,7 +1795,61 @@ public:
 	* @note Ensure that the system is initialized before calling this function.
 	*/
 	int send_topology_query_msg();
-    
+
+    /** Build an unfragmented IEEE 1905 vendor CMDU. Caller supplies the AL identities
+     * and message ID; buffer and encoded_size are unchanged on failure.
+     */
+    static em_fwdnld_encode_result_t create_fwdnld_service_request_msg(
+        const em_fwdnld_al_mac_t &source, const em_fwdnld_al_mac_t &destination,
+        const em_fwdnld_transaction_id_t &transaction, uint16_t message_id,
+        std::string_view target_version, unsigned char *buff, size_t buff_sz,
+        size_t &encoded_size) noexcept;
+
+    static em_fwdnld_encode_result_t create_fwdnld_service_response_msg(
+        const em_fwdnld_al_mac_t &source, const em_fwdnld_al_mac_t &destination,
+        const em_fwdnld_transaction_id_t &transaction, uint16_t message_id,
+        em_fwdnld_service_status_t status, unsigned char *buff, size_t buff_sz,
+        size_t &encoded_size) noexcept;
+
+    static em_fwdnld_encode_result_t create_fwdnld_layer3_path_request_msg(
+        const em_fwdnld_al_mac_t &source, const em_fwdnld_al_mac_t &destination,
+        const em_fwdnld_transaction_id_t &transaction, uint16_t message_id,
+        uint16_t service_mid, const em_fwdnld_request_t &request, unsigned char *buff,
+        size_t buff_sz, size_t &encoded_size) noexcept;
+
+    static em_fwdnld_encode_result_t create_fwdnld_layer3_path_response_msg(
+        const em_fwdnld_al_mac_t &source, const em_fwdnld_al_mac_t &destination,
+        const em_fwdnld_transaction_id_t &transaction, uint16_t path_mid,
+        uint16_t service_mid, em_fwdnld_path_status_t status, unsigned char *buff,
+        size_t buff_sz, size_t &encoded_size) noexcept;
+
+    // Distinguish unrelated vendor traffic from malformed firmware messages.
+    // Outputs are unchanged on failure. A path request requires a path output.
+    static em_fwdnld_service_kind_t decode_fwdnld_service_msg(
+        const unsigned char *buff, size_t len, em_fwdnld_service_message_t &output,
+        em_fwdnld_path_request_t *path = nullptr) noexcept;
+
+    /** Negotiate firmware service using the existing Controller AL node and send_frame().
+     * Successful submission does not imply Agent acknowledgement or firmware completion.
+     */
+    em_fwdnld_send_result_t send_fwdnld_service_request_msg(
+        const em_fwdnld_al_mac_t &agent,
+        const em_fwdnld_transaction_id_t &transaction, uint16_t message_id,
+        std::string_view target_version);
+
+    em_fwdnld_send_result_t send_fwdnld_service_response_msg(
+        const em_fwdnld_al_mac_t &controller,
+        const em_fwdnld_transaction_id_t &transaction, uint16_t message_id,
+        em_fwdnld_service_status_t status);
+
+    em_fwdnld_send_result_t send_fwdnld_layer3_path_request_msg(
+        const em_fwdnld_al_mac_t &agent, const em_fwdnld_transaction_id_t &transaction,
+        uint16_t message_id, uint16_t service_mid, const em_fwdnld_request_t &request);
+
+    em_fwdnld_send_result_t send_fwdnld_layer3_path_response_msg(
+        const em_fwdnld_al_mac_t &controller, const em_fwdnld_transaction_id_t &transaction,
+        uint16_t path_mid, uint16_t service_mid, em_fwdnld_path_status_t status);
+
 	/**!
 	 * @brief Sends an auto-configuration renewal message.
 	 *
