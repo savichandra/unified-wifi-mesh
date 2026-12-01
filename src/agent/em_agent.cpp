@@ -37,6 +37,7 @@
 #include <pthread.h>
 #include <cjson/cJSON.h>
 #include "em_agent.h"
+#include "em_fwdnld_platform.h"
 #include "em_ext_hooks.h"
 #include "em_msg.h"
 #include "ieee80211.h"
@@ -49,6 +50,8 @@
 #include <vector>
 #include <fstream>
 #include <cctype>
+#include <algorithm>
+#include <cstring>
 #ifdef AL_SAP
 #include "al_service_access_point.h"
 #endif
@@ -1519,10 +1522,258 @@ void em_agent_t::handle_vendor_data(em_bus_event_t *evt)
     }
 }
 
+em_t *em_agent_t::get_fwdnld_peer_transport(const em_fwdnld_service_message_t &message)
+{
+    // Reuse the Agent AL node and the Controller identity learned by onboarding.
+    // This is a peer-identity check, not cryptographic authentication.
+    // The AL node survives radio-node deletion, as in other Agent handlers.
+    auto *transport = get_al_node();
+    const auto *controller = m_data_model.get_ctrl_al_interface_mac();
+    const auto *local = transport ? transport->get_al_interface_mac() : nullptr;
+    if (!transport || !transport->is_al_interface_em() ||
+            transport->get_service_type() != em_service_type_agent ||
+            !controller || !local ||
+            !std::equal(message.source.begin(), message.source.end(), controller) ||
+            !std::equal(message.destination.begin(), message.destination.end(), local))
+        return nullptr;
+    return transport;
+}
+
+void em_agent_t::handle_fwdnld_service_request(const em_fwdnld_service_message_t &request)
+{
+    using status_t = em_fwdnld_service_status_t;
+    using kind_t = em_fwdnld_service_kind_t;
+    if (request.kind != kind_t::request)
+        return;
+
+    auto *transport = get_fwdnld_peer_transport(request);
+    if (!transport) {
+        em_printfout("FW_SERVICE: controller=" MACSTRFMT " mid=0x%04x status=unexpected_peer",
+            MAC2STR(request.source.data()), static_cast<unsigned int>(request.message_id));
+        return;
+    }
+
+    const auto now = fwdnld_clock::now();
+    fwdnld_service_record_t *available = nullptr;
+    fwdnld_service_record_t *duplicate = nullptr;
+    bool busy = m_fwdnld_platform_active.load();
+    for (auto &record : m_fwdnld_service_records) {
+        if (record.used && now >= record.deadline)
+            record = fwdnld_service_record_t{};
+        if (!record.used) {
+            if (!available)
+                available = &record;
+            continue;
+        }
+        if (record.request.transaction == request.transaction) {
+            if (record.request.source != request.source ||
+                    record.request.destination != request.destination ||
+                    record.request.message_id != request.message_id ||
+                    record.request.target_version != request.target_version) {
+                em_printfout("FW_SERVICE: controller=" MACSTRFMT " mid=0x%04x status=transaction_conflict",
+                    MAC2STR(request.source.data()), static_cast<unsigned int>(request.message_id));
+                return;
+            }
+            duplicate = &record;
+        }
+        if (record.status == status_t::success)
+            busy = true;
+    }
+
+    status_t status = status_t::service_busy;
+    if (duplicate) {
+        status = duplicate->status;
+    } else if (available) {
+        em_fwdnld_identity_t identity{};
+        if (!get_fwdnld_device_identity(identity)) {
+            status = status_t::service_not_ready;
+        } else if (std::strcmp(request.target_version.data(), identity.device_info.software_version) == 0) {
+            status = status_t::already_current;
+        } else if (!busy) {
+            // Acceptance reserves service; firmware transfer is not started here.
+            status = status_t::success;
+        }
+        available->request = request;
+        available->status = status;
+        available->deadline = now + fwdnld_service_lease;
+        available->used = true;
+    }
+    // Full replay cache fails closed (busy). Keep accepted records even if
+    // transmission fails; a repeated request can resend the identical response.
+    const auto result = transport->send_fwdnld_service_response_msg(request.source,
+        request.transaction, request.message_id, status);
+    em_printfout("FW_SERVICE: controller=" MACSTRFMT " mid=0x%04x target=%s code=%u status=%s duplicate=%u",
+        MAC2STR(request.source.data()), static_cast<unsigned int>(request.message_id),
+        request.target_version.data(), static_cast<unsigned int>(status),
+        result == em_fwdnld_send_result_t::sent ? "response_sent" : "response_send_failed",
+        static_cast<unsigned int>(duplicate != nullptr));
+}
+
+// Local Platform Manager staging is deliberately independent of the F105
+// metadata acknowledgement. No EasyMesh transaction fields cross the bus.
+static void log_fwdnld_platform_result(const em_fwdnld_path_request_t &path,
+    const em_fwdnld_platform_result_t &result)
+{
+    em_printfout("FW_PLATFORM: request=%s service_mid=0x%04x path_mid=0x%04x status=%s property=%s bus_rc=%d writes=%u",
+        path.request_id.data(), static_cast<unsigned int>(path.service_message_id),
+        static_cast<unsigned int>(path.service.message_id), em_fwdnld_platform_status_name(result.status),
+        result.property ? result.property : "-", static_cast<int>(result.bus_rc), result.writes_completed);
+}
+
+void em_agent_t::forward_fwdnld_platform_metadata(const em_fwdnld_path_request_t &path,
+    em_fwdnld_platform_mode_t mode)
+{
+    using platform_mode = em_fwdnld_platform_mode_t;
+    using platform_status = em_fwdnld_platform_status_t;
+    // Opt-in lab staging only; the upstream legacy trigger automatically
+    // proceeds to flash/reboot and cannot enforce the requested integrity policy.
+    if (mode == platform_mode::disabled || mode == platform_mode::invalid) {
+        log_fwdnld_platform_result(path, {mode == platform_mode::disabled ?
+            platform_status::disabled : platform_status::invalid_mode});
+        return;
+    }
+    auto *desc = get_bus_descriptor();
+    if (!desc || !desc->bus_open_fn || !desc->bus_close_fn || !desc->bus_data_get_fn ||
+            !desc->bus_data_free_fn || !desc->bus_set_fn) {
+        log_fwdnld_platform_result(path, {platform_status::platform_unavailable});
+        return;
+    }
+    if (m_fwdnld_platform_active.exchange(true)) {
+        log_fwdnld_platform_result(path, {platform_status::platform_busy});
+        return;
+    }
+    // Only the Agent event thread touches the thread object. A completed
+    // worker has already released its handle before clearing the active flag.
+    try {
+        if (m_fwdnld_platform_worker.joinable())
+            m_fwdnld_platform_worker.join();
+        m_fwdnld_platform_worker = std::thread([this, desc, path, mode]() {
+            em_fwdnld_platform_result_t result{};
+            bus_handle_t handle{};
+            char component[] = "EasyMesh_fwdnld_agent";
+            bool opened = false;
+            try {
+                // Reuse the initialized bus descriptor, with an independent
+                // consumer handle to avoid blocking or sharing the Agent's
+                // OneWifi subscription handle. Do not call bus_init again.
+                const auto rc = desc->bus_open_fn(&handle, component);
+                if (rc != bus_error_success) {
+                    result = {platform_status::platform_unavailable, nullptr, rc};
+                } else {
+                    opened = true;
+                    result = em_fwdnld_platform_stage_metadata(*desc, handle, path, mode);
+                }
+            } catch (...) {
+                result.status = platform_status::internal_error;
+            }
+            if (opened) {
+                const auto rc = desc->bus_close_fn(&handle);
+                if (rc != bus_error_success) {
+                    em_printfout("FW_PLATFORM: request=%s status=bus_close_failed bus_rc=%d",
+                        path.request_id.data(), static_cast<int>(rc));
+                }
+            }
+            log_fwdnld_platform_result(path, result);
+            m_fwdnld_platform_active.store(false);
+        });
+    } catch (...) {
+        m_fwdnld_platform_active.store(false);
+        log_fwdnld_platform_result(path, {platform_status::internal_error});
+    }
+}
+
+void em_agent_t::handle_fwdnld_path_request(const em_fwdnld_path_request_t &path)
+{
+    const auto &message = path.service;
+    if (message.kind != em_fwdnld_service_kind_t::path_request)
+        return;
+    const auto log = [&path, &message](const char *status) {
+        // Do not log the URL or digest; signed URLs may contain credentials.
+        em_printfout("FW_PATH: request=%s controller=" MACSTRFMT " service_mid=0x%04x path_mid=0x%04x status=%s",
+            path.request_id.data(), MAC2STR(message.source.data()), static_cast<unsigned int>(path.service_message_id),
+            static_cast<unsigned int>(message.message_id), status);
+    };
+    auto *transport = get_fwdnld_peer_transport(message);
+    if (!transport) {
+        log("unexpected_peer");
+        return;
+    }
+
+    using path_status = em_fwdnld_path_status_t;
+    const auto reply = [&](path_status status) {
+        const auto outcome = transport->send_fwdnld_layer3_path_response_msg(message.source,
+            message.transaction, message.message_id, path.service_message_id, status);
+        em_printfout("FW_PATH: request=%s controller=" MACSTRFMT " service_mid=0x%04x path_mid=0x%04x code=%u status=%s",
+            path.request_id.data(), MAC2STR(message.source.data()), static_cast<unsigned int>(path.service_message_id),
+            static_cast<unsigned int>(message.message_id), static_cast<unsigned int>(status),
+            outcome == em_fwdnld_send_result_t::sent ? "response_sent" : "response_send_failed");
+    };
+    const auto now = fwdnld_clock::now();
+    for (auto &record : m_fwdnld_service_records) {
+        if (!record.used || record.request.transaction != message.transaction)
+            continue;
+        if (now >= record.deadline) {
+            record = fwdnld_service_record_t{};
+            log("service_expired");
+            reply(path_status::service_expired);
+            return;
+        }
+        if (record.status != em_fwdnld_service_status_t::success ||
+                !em_fwdnld_path_matches_service(path, record.request)) {
+            log("service_mismatch");
+            reply(path_status::service_mismatch);
+            return;
+        }
+        if (record.path.service.kind == em_fwdnld_service_kind_t::path_request) {
+            const bool duplicate = em_fwdnld_same_path(record.path, path);
+            log(duplicate ? "duplicate_path" : "path_conflict");
+            reply(duplicate ? record.path_status : path_status::path_conflict);
+            return;
+        }
+        // Cache both acceptance and rejection for consistent replay responses.
+        record.path = path;
+        if (!em_fwdnld_transport_allowed(path.url.data(), ::getenv("EM_FWDNLD_ALLOW_HTTP"))) {
+            log("transport_not_allowed");
+            reply(record.path_status);
+            return;
+        }
+        const auto mode = em_fwdnld_platform_mode(::getenv("EM_FWDNLD_PLATFORM_STAGE_MODE"));
+        const auto validation = em_fwdnld_platform_validate_metadata(path, mode);
+        // Preserve wire-only operation when staging is explicitly disabled.
+        if (validation.status != em_fwdnld_platform_status_t::metadata_validated &&
+                validation.status != em_fwdnld_platform_status_t::disabled) {
+            log_fwdnld_platform_result(path, validation);
+            reply(record.path_status);
+            return;
+        }
+        // F105 acknowledges deterministic metadata validation, not RBUS
+        // admission or download. Only the first accepted path schedules staging.
+        record.path_status = path_status::accepted;
+        log("metadata_validated");
+        reply(record.path_status);
+        forward_fwdnld_platform_metadata(record.path, mode);
+        return;
+    }
+    log("no_service_context");
+    reply(path_status::no_service_context);
+}
+
 void em_agent_t::handle_bus_event(em_bus_event_t *evt)
 {   
 
     switch (evt->type) {
+        case em_bus_event_type_fwdnld_service: {
+            em_fwdnld_service_message_t request{};
+            if (evt->data_len == sizeof(request)) {
+                std::memcpy(&request, evt->u.raw_buff, sizeof(request));
+                handle_fwdnld_service_request(request);
+            } else if (evt->data_len == sizeof(em_fwdnld_path_request_t)) {
+                em_fwdnld_path_request_t path{};
+                std::memcpy(&path, evt->u.raw_buff, sizeof(path));
+                handle_fwdnld_path_request(path);
+            }
+            break;
+        }
         case em_bus_event_type_dev_init:
             handle_dev_init(evt);
             break;
@@ -1753,6 +2004,10 @@ void em_agent_t::handle_1s_tick()
 
 void em_agent_t::handle_250ms_tick()
 {
+    // The timeout handler and firmware events run on the manager thread.
+    // Reap a finished worker promptly, never wait on an active RBUS call.
+    if (!m_fwdnld_platform_active.load() && m_fwdnld_platform_worker.joinable())
+        m_fwdnld_platform_worker.join();
     m_orch->handle_timeout();
 }
 
@@ -2036,6 +2291,9 @@ void em_agent_t::input_listener()
         }
     }
     em_printfout("Received data:\r\n%s\r\n", reinterpret_cast<char *>(data.raw_data.bytes));
+
+    /* Retrieve the device information to populate firmware device info tlv in WSC M1 */
+    fill_fwdnld_device_info();
 
     g_agent.io_process(em_bus_event_type_dev_init, reinterpret_cast<unsigned char *>(data.raw_data.bytes), data.raw_data_len);
     free(data.raw_data.bytes);
@@ -3225,6 +3483,165 @@ bool em_agent_t::try_start_dpp_onboarding()  {
     return true;
 }
 
+void em_agent_t::fill_fwdnld_device_info()
+{
+    em_fwdnld_identity_t identity{};
+    char platform_oui[11] = {};
+    wifi_bus_desc_t *desc = get_bus_descriptor();
+
+    constexpr char device_properties[] = "/etc/device.properties";
+    constexpr char version_file[] = "/version.txt";
+
+    const auto read_string = [this, desc](const char *name, char *out, size_t capacity) {
+        if (!desc || !desc->bus_data_get_fn ||  !desc->bus_data_free_fn)
+            return false;
+
+        raw_data_t data{};
+
+        const bus_error_t rc = desc->bus_data_get_fn(&m_bus_hdl, name, &data);
+        const bool ok = rc == bus_error_success && data.data_type == bus_data_type_string &&
+            em_fwdnld_copy_platform_text(data.raw_data.bytes, data.raw_data_len, out, capacity);
+        desc->bus_data_free_fn(&data);
+        if (!ok)
+            em_printfout("FW_IDENTITY: RBUS unavailable or invalid %s (bus rc=%d)", name, rc);
+        return ok;
+    };
+
+    /* use RBUS as the primary source and platform files as a fallback for lightweight EM extender builds */
+    const auto read_identity = [&read_string](const char *parameter, const char *path, const char *key, char separator,
+        char *out, size_t capacity) {
+
+        if (read_string(parameter, out, capacity))
+            return true;
+
+        if (read_fwdnld_file_value(path, key, separator, out, capacity)) {
+            em_printfout("FW_IDENTITY: %s acquired from %s", key, path);
+            return true;
+        }
+        em_printfout("FW_IDENTITY: unable to acquire %s from %s", key, path);
+        return false;
+    };
+
+    // Manufacturer
+    const bool manufacturer_ok = read_identity("Device.DeviceInfo.Manufacturer", device_properties, "MANUFACTURER", '=',
+        identity.manufacturer, sizeof(identity.manufacturer));
+
+    // Hardware model
+    const bool model_ok = read_identity("Device.DeviceInfo.ModelName", device_properties, "MODEL_NAME", '=',
+        identity.model, sizeof(identity.model));
+
+    // Hardware version
+    const bool hw_ok = read_identity("Device.DeviceInfo.HardwareVersion", device_properties, "HARDWARE_VERSION", '=',
+        identity.device_info.hardware_version, sizeof(identity.device_info.hardware_version));
+
+    // Software version.
+    const bool sw_ok = read_identity("Device.DeviceInfo.SoftwareVersion", version_file, "imagename", ':',
+        identity.device_info.software_version, sizeof(identity.device_info.software_version));
+
+    // ManufacturerOUI
+    const bool oui_read = read_string("Device.DeviceInfo.ManufacturerOUI", platform_oui, sizeof(platform_oui));
+
+    bool oui_ok = oui_read && em_fwdnld_normalize_oui(platform_oui, std::strlen(platform_oui),
+            identity.device_info.manufacturer_oui);
+
+    // Check an authoritative platform property when RBUS
+    // does not provide a valid ManufacturerOUI.
+    char file_oui[11] = {};
+
+    const bool file_oui_read = !oui_ok && read_fwdnld_file_value(device_properties, "MANUFACTURER_OUI", '=',
+            file_oui,  sizeof(file_oui));
+
+    if (file_oui_read) {
+        oui_ok = em_fwdnld_normalize_oui(file_oui, std::strlen(file_oui), identity.device_info.manufacturer_oui);
+
+        if (oui_ok)
+            em_printfout("FW_IDENTITY: MANUFACTURER_OUI acquired from %s", device_properties);
+    }
+
+    // The BPi Gateway reports 0xFFFFFFFE, and EM extender builds do not expose DeviceInfo through RBUS.
+    // Remove this workaround before production release.
+    if (!oui_ok && !file_oui_read && (!oui_read || std::strcmp(platform_oui, "0xFFFFFFFE") == 0)) {
+        constexpr char test_oui[] = "AABBCC";
+        if (oui_read)
+            em_printfout("FW_IDENTITY: Invalid platform ManufacturerOUI=%s, using test OUI=%s", platform_oui, test_oui);
+        else
+            em_printfout("FW_IDENTITY: ManufacturerOUI unavailable, using test OUI=%s", test_oui);
+
+        oui_ok = em_fwdnld_normalize_oui(test_oui, sizeof(test_oui) - 1, identity.device_info.manufacturer_oui);
+    }
+
+    if (!oui_ok)
+        em_printfout("FW_IDENTITY: ManufacturerOUI must be a 24-bit hexadecimal identifier");
+
+    // Advertise firmware identity only when all mandatory parameters have been successfully acquired and validated.
+    const bool ready = manufacturer_ok && oui_ok && model_ok && hw_ok && sw_ok && em_fwdnld_validate_identity(&identity);
+
+    // Publish the complete identity atomically.
+    pthread_mutex_lock(&m_fwdnld_identity_mutex);
+    m_fwdnld_identity = ready ? identity : em_fwdnld_identity_t{};
+    m_fwdnld_identity_ready = ready;
+    pthread_mutex_unlock(&m_fwdnld_identity_mutex);
+
+    if (ready) {
+        em_printfout("FW_IDENTITY: local manufacturer=%s oui=%s model=%s hw=%s sw=%s",
+            identity.manufacturer,
+            identity.device_info.manufacturer_oui,
+            identity.model,
+            identity.device_info.hardware_version,
+            identity.device_info.software_version);
+    } else {
+        em_printfout("FW_IDENTITY: not advertising firmware identity, normal onboarding continues");
+    }
+}
+
+bool em_agent_t::get_fwdnld_device_identity(em_fwdnld_identity_t &identity)
+{
+    pthread_mutex_lock(&m_fwdnld_identity_mutex);
+    const bool ready = m_fwdnld_identity_ready;
+    if (ready)
+        identity = m_fwdnld_identity;
+    pthread_mutex_unlock(&m_fwdnld_identity_mutex);
+    return ready;
+}
+
+
+bool em_agent_t::read_fwdnld_file_value(const char *path, const char *key, char separator, char *out, size_t capacity)
+{
+    if (!path || !key || !out || capacity == 0)
+        return false;
+
+    std::ifstream file(path);
+    if (!file.is_open())
+        return false;
+
+    const std::string prefix = std::string(key) + separator;
+    std::string line, value;
+    bool found = false;
+
+    while (std::getline(file, line)) {
+        // Handle files containing CRLF line endings.
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+
+        // Match the exact property name and separator.
+        if (line.compare(0, prefix.size(), prefix) != 0)
+            continue;
+
+        // Reject ambiguous duplicate properties.
+        if (found)
+            return false;
+
+        value = line.substr(prefix.size());
+        found = true;
+    }
+
+    if (!found || file.bad())
+        return false;
+
+    // Reuse the existing firmware identity validation and reject invalid or oversized values without truncation.
+    return em_fwdnld_copy_text(reinterpret_cast<const uint8_t *>(value.data()), value.size(), out, capacity);
+}
+
 em_agent_t::em_agent_t()
     : m_orch(nullptr), m_data_model(), m_data_model_path{}, m_agent_cmd(nullptr), m_simulator(), m_bus_hdl{}
 {
@@ -3233,8 +3650,14 @@ em_agent_t::em_agent_t()
 
 em_agent_t::~em_agent_t()
 {
+    // Do not detach a worker that captures Agent state.
+    if (m_fwdnld_platform_worker.joinable())
+        m_fwdnld_platform_worker.join();
     if (pthread_mutex_destroy(&m_tx_power_mutex) != 0) {
         em_printfout("Failed to destroy transmit power GET mutex");
+    }
+    if (pthread_mutex_destroy(&m_fwdnld_identity_mutex) != 0) {
+        em_printfout("Failed to destroy firmware download device identity mutex");
     }
 }
 #ifdef AL_SAP

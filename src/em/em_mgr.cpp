@@ -45,6 +45,8 @@
 #include "em_msg.h"
 #include "em_cmd.h"
 #include "util.h"
+#include <cstring>
+#include <utility>
 
 #ifdef AL_SAP
 #include "al_service_access_point.h"
@@ -132,6 +134,44 @@ void em_mgr_t::proto_process(unsigned char *data, unsigned int len, em_t *al_em)
 {
     em_event_t	*evt;
     em_t *em = NULL;
+
+    em_fwdnld_service_message_t service{};
+    em_fwdnld_path_request_t path{};
+    static_assert(sizeof(path) != sizeof(service) && sizeof(path) <= EM_MAX_EVENT_DATA_LEN,
+        "Invalid firmware event payload size");
+    const auto kind = em_configuration_t::decode_fwdnld_service_msg(data, len, service, &path);
+    if (kind != em_fwdnld_service_kind_t::not_service) {
+        if (kind == em_fwdnld_service_kind_t::invalid) {
+            em_printfout("FW_SERVICE: status=malformed_message");
+            return;
+        }
+        const bool path_request = kind == em_fwdnld_service_kind_t::path_request;
+        const bool path_response = kind == em_fwdnld_service_kind_t::path_response;
+        if ((get_service_type() == em_service_type_agent && kind != em_fwdnld_service_kind_t::request && !path_request) ||
+                (get_service_type() == em_service_type_ctrl && kind != em_fwdnld_service_kind_t::response && !path_response)) {
+            return;
+        }
+
+        em_printfout("%s: rx_src=" MACSTRFMT " rx_dst=" MACSTRFMT " mid=0x%04x status=message_received",
+            (path_request || path_response) ? "FW_PATH" : "FW_SERVICE", MAC2STR(service.source.data()), MAC2STR(service.destination.data()),
+            static_cast<unsigned int>(service.message_id));
+
+        // Own the decoded event, not an RX pointer or a generic radio command.
+        // F105 uses the same bounded service event as F102/F103.
+        const void *payload = path_request ? static_cast<const void *>(&path) : static_cast<const void *>(&service);
+        const size_t payload_size = path_request ? sizeof(path) : sizeof(service);
+        auto *event = static_cast<em_event_t *>(calloc(1, sizeof(em_event_t) + payload_size));
+        if (!event) {
+            em_printfout("FW_SERVICE: status=event_allocation_failed");
+            return;
+        }
+        event->type = em_event_type_bus;
+        event->u.bevt.type = em_bus_event_type_fwdnld_service;
+        event->u.bevt.data_len = static_cast<unsigned int>(payload_size);
+        std::memcpy(event->u.bevt.u.raw_buff, payload, payload_size);
+        push_to_queue(event);
+        return;
+    }
 
     em = find_em_for_msg_type(data, len, al_em);
     if (em == NULL) {
@@ -524,11 +564,15 @@ void em_mgr_t::handle_timeout()
 
 unsigned short em_mgr_t::get_next_msg_id()
 {
-    m_msg_id++;
-    if (m_msg_id == 0) {
-        m_msg_id = 1;
-    }
-    return m_msg_id;
+    unsigned short current = m_msg_id.load(std::memory_order_relaxed);
+    unsigned short next;
+    do {
+        next = static_cast<unsigned short>(current + 1U);
+        if (next == 0) {
+            next = 1;
+        }
+    } while (!m_msg_id.compare_exchange_weak(current, next, std::memory_order_relaxed));
+    return next;
 }
 
 int em_mgr_t::start()
