@@ -62,6 +62,11 @@ AlServiceAccessPoint* g_sap;
 MacAddress g_al_mac_sap;
 #endif
 
+struct autoconfig_commit_payload_t {
+    em_commit_info_t commit;
+    mac_address_t local_al_mac;
+};
+
 void em_ctrl_t::handle_dm_commit(em_bus_event_t *evt)
 {
     em_commit_info_t *info;
@@ -70,6 +75,24 @@ void em_ctrl_t::handle_dm_commit(em_bus_event_t *evt)
     dm_easy_mesh_t *ref_dm;
     dm_network_t *net, *pnet;
     dm_network_ssid_t *net_ssid, *pnet_ssid;
+
+    if (evt == NULL || evt->data_len < sizeof(em_commit_info_t) ||
+            evt->data_len > EM_MAX_EVENT_DATA_LEN) {
+        em_printfout("Invalid DM commit event length");
+        return;
+    }
+
+    const bool deferred_search = evt->data_len > sizeof(em_commit_info_t);
+    autoconfig_commit_payload_t pending = {};
+    unsigned int frame_len = 0;
+    if (deferred_search) {
+        if (evt->data_len < sizeof(pending) + sizeof(em_raw_hdr_t) + sizeof(em_cmdu_t)) {
+            em_printfout("Invalid deferred AutoConfig Search payload");
+            return;
+        }
+        memcpy(&pending, evt->u.raw_buff, sizeof(pending));
+        frame_len = static_cast<unsigned int>(evt->data_len - sizeof(pending));
+    }
 
     info = &evt->u.commit;
 
@@ -90,24 +113,85 @@ void em_ctrl_t::handle_dm_commit(em_bus_event_t *evt)
             *pnet = *net;
 
             ref_dm = get_data_model(net->m_net_info.id, net->m_net_info.ctrl_id.mac);
-            assert(ref_dm != NULL);
+            if (ref_dm == NULL) {
+                em_printfout("DM commit failed: controller DM missing for %s", mac_str);
+                return;
+            }
             new_dm.set_num_network_ssid(ref_dm->get_num_network_ssid());
             for (unsigned int i = 0; i < ref_dm->get_num_network_ssid(); i++) {
                 pnet_ssid = new_dm.get_network_ssid(i);
                 net_ssid = ref_dm->get_network_ssid(i);
                 *pnet_ssid = *net_ssid;
             }
+        } else {
+            em_printfout("DM commit failed: network not found for %s", mac_str);
+            return;
         }
         em_printfout("data model dev mac: %s and int.mac: %s\n", util::mac_to_string(new_dm.m_device.m_device_info.id.dev_mac).c_str(),
             util::mac_to_string(new_dm.m_device.m_device_info.intf.mac).c_str());
         new_dm.m_device.m_device_info.is_emplus_agent = info->is_emplus_agent;
         new_dm.m_device.set_peer_profile(info->peer_profile);
         new_dm.set_db_cfg_param(db_cfg_type_device_list_update, "");
-        m_data_model.set_config(&new_dm);
+        if (m_data_model.set_config(&new_dm) != 0 ||
+                new_dm.db_cfg_type_is_set(db_cfg_type_device_list_update)) {
+            em_printfout("DM commit failed for agent %s", mac_str);
+            return;
+        }
+
+        // set_config() does not reliably propagate individual table failures.
+        dm = m_data_model.get_data_model(info->net_id, info->mac);
+        if (dm == NULL) {
+            em_printfout("DM not found after commit for agent %s", mac_str);
+            return;
+        }
     } else {
         dm->get_device_info()->is_emplus_agent = info->is_emplus_agent;
         dm->set_db_cfg_param(db_cfg_type_device_list_update, "");
     }
+
+    if (!deferred_search) {
+        return;
+    }
+
+    dm->get_device()->set_peer_profile(info->peer_profile);
+
+    // give the AL EM its own frame copy, as in em_mgr_t::proto_process().
+    em_event_t *frame_evt = static_cast<em_event_t *>(calloc(1, sizeof(em_event_t)));
+    if (frame_evt == NULL) {
+        em_printfout("Failed to allocate deferred AutoConfig Search event");
+        return;
+    }
+    frame_evt->type = em_event_type_frame;
+    frame_evt->u.fevt.frame = static_cast<unsigned char *>(malloc(frame_len));
+    if (frame_evt->u.fevt.frame == NULL) {
+        free(frame_evt);
+        em_printfout("Failed to allocate deferred AutoConfig Search frame");
+        return;
+    }
+    frame_evt->u.fevt.frame_len = frame_len;
+    memcpy(frame_evt->u.fevt.frame, evt->u.raw_buff + sizeof(pending), frame_len);
+
+    // Resolve the original receiving AL node rather than retaining a pointer
+    // across asynchronous processing. create_node() uses the "<MAC>_al" key.
+    mac_addr_str_t al_mac_str = {};
+    char al_key[32] = {};
+    dm_easy_mesh_t::macbytes_to_string(pending.local_al_mac, al_mac_str);
+    snprintf(al_key, sizeof(al_key), "%s_al", al_mac_str);
+
+    pthread_mutex_lock(&m_mutex);
+    em_t *al_em = static_cast<em_t *>(hash_map_get(m_em_map, al_key));
+    if (al_em == NULL || !al_em->is_al_interface_em()) {
+        pthread_mutex_unlock(&m_mutex);
+        free(frame_evt->u.fevt.frame);
+        free(frame_evt);
+        em_printfout("AL EM unavailable for deferred AutoConfig Search: %s", al_key);
+        return;
+    }
+
+    em_printfout("DM ready for agent %s; dispatching deferred AutoConfig Search", mac_str);
+    // Do not call proto_process(): it would enqueue another commit event.
+    al_em->push_to_queue(frame_evt);
+    pthread_mutex_unlock(&m_mutex);
 }
 
 // Non-positive analyze_*() result: 0/NO_CHANGE is a no-op, any other negative is an error.
@@ -1600,7 +1684,6 @@ em_t *em_ctrl_t::find_em_for_msg_type(unsigned char *data, unsigned int len, em_
     em_profile_type_t profile;
     mac_addr_str_t mac_str1 = {0}, mac_str2 = {0};
     unsigned int i = 0;
-    em_commit_info_t dm_commit = {};
     em_supported_service_t svc = {};
     uint8_t is_emplus;
     em_tlv_t    *tlv;
@@ -1627,7 +1710,7 @@ em_t *em_ctrl_t::find_em_for_msg_type(unsigned char *data, unsigned int len, em_
     cmdu = reinterpret_cast<em_cmdu_t *> (data + sizeof(em_raw_hdr_t));
 
     switch (htons(cmdu->type)) {
-        case em_msg_type_autoconf_search:
+        case em_msg_type_autoconf_search: {
             if (em_msg_t(data + (sizeof(em_raw_hdr_t) + sizeof(em_cmdu_t)), len - static_cast<unsigned int> (sizeof(em_raw_hdr_t) + sizeof(em_cmdu_t))).get_freq_band(&band) == false) {
                 return NULL;
             }
@@ -1649,25 +1732,46 @@ em_t *em_ctrl_t::find_em_for_msg_type(unsigned char *data, unsigned int len, em_
                 }
             }
 
-            if ((dm = get_data_model(GLOBAL_NET_ID, const_cast<const unsigned char *> (intf.mac))) == NULL) {
-                if (em_msg_t(data + (sizeof(em_raw_hdr_t) + sizeof(em_cmdu_t)), len - static_cast<unsigned int> (sizeof(em_raw_hdr_t) + sizeof(em_cmdu_t))).get_profile(&profile) == false) {
-                    profile = em_profile_type_1;
-                }
-                //dm = create_data_model(GLOBAL_NET_ID, const_cast<const em_interface_t *> (&intf), profile);
-                memcpy(dm_commit.mac, intf.mac, sizeof(mac_addr_t));
-                strncpy(dm_commit.net_id, GLOBAL_NET_ID, sizeof(dm_commit.net_id));
-                dm_commit.is_emplus_agent = is_emplus;
-                dm_commit.peer_profile = profile;
-                io_process(em_bus_event_type_dm_commit, reinterpret_cast<unsigned char *> (&dm_commit), sizeof(em_commit_info_t));
-                em_printfout("[%s] Creating data model for mac: %s net: %s emplus: %d\n", __func__, mac_str1, GLOBAL_NET_ID, is_emplus);
-            } else {
-                dm->get_device_info()->is_emplus_agent = is_emplus;
-                dm->set_db_cfg_param(db_cfg_type_device_list_update, "");
-                dm_easy_mesh_t::macbytes_to_string(dm->get_agent_al_interface_mac(), mac_str1);
-                em_printfout("[%s] Found existing data model for mac: %s net: %s emplus: %d\n", __func__, mac_str1, GLOBAL_NET_ID, is_emplus);
+            // Serialize every Search with the manager's DM commit path. Even
+            // a visible DM may still be under initialization by an earlier commit.
+            profile = em_profile_type_reserved;
+            if (!em_msg_t(data + sizeof(em_raw_hdr_t) + sizeof(em_cmdu_t),
+                    len - static_cast<unsigned int>(sizeof(em_raw_hdr_t) + sizeof(em_cmdu_t)))
+                    .get_profile_type(&profile) || profile == em_profile_type_reserved) {
+                profile = em_profile_type_1;
             }
-            em = al_em;
-            break;
+
+            autoconfig_commit_payload_t pending = {};
+            if (al_em == NULL || len > EM_MAX_EVENT_DATA_LEN - sizeof(pending)) {
+                em_printfout("Cannot defer AutoConfig Search for %s", mac_str1);
+                return NULL;
+            }
+            memcpy(pending.commit.mac, intf.mac, sizeof(mac_address_t));
+            snprintf(pending.commit.net_id, sizeof(pending.commit.net_id), "%s", GLOBAL_NET_ID);
+            pending.commit.is_emplus_agent = is_emplus;
+            pending.commit.peer_profile = profile;
+            memcpy(pending.local_al_mac, al_em->get_radio_interface_mac(), sizeof(mac_address_t));
+
+            // Queue an owned inline payload; the manager frees the event. Use
+            // the queue directly so allocation failure can be handled here.
+            const unsigned int payload_len = static_cast<unsigned int>(sizeof(pending) + len);
+            em_event_t *evt = static_cast<em_event_t *>(calloc(1, sizeof(em_event_t) + payload_len));
+            if (evt == NULL) {
+                em_printfout("Failed to allocate AutoConfig Search commit event");
+                return NULL;
+            }
+            evt->type = em_event_type_bus;
+            evt->u.bevt.type = em_bus_event_type_dm_commit;
+            evt->u.bevt.data_len = payload_len;
+            memcpy(evt->u.bevt.u.raw_buff, &pending, sizeof(pending));
+            memcpy(evt->u.bevt.u.raw_buff + sizeof(pending), data, len);
+
+            em_printfout("Deferring AutoConfig Search until DM commit for agent %s", mac_str1);
+            push_to_queue(evt);
+
+            // The manager dispatches this Search after completing the commit.
+            return NULL;
+        }
 
         case em_msg_type_autoconf_wsc:
             if (em_msg_t(data + (sizeof(em_raw_hdr_t) + sizeof(em_cmdu_t)),
