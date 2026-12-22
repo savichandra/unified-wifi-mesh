@@ -29,6 +29,9 @@
 #include "bus.h"
 
 #include <string>
+#include <chrono>
+#include <atomic>
+#include <thread>
 
 #ifdef AL_SAP
 #define DATA_SOCKET_PATH "/tmp/al_data_socket"
@@ -37,6 +40,7 @@
 
 class em_cmd_agent_t;
 class AlServiceAccessPoint;
+enum class em_fwdnld_platform_mode_t;
 
 class em_agent_t : public em_mgr_t {
 
@@ -57,6 +61,75 @@ class em_agent_t : public em_mgr_t {
     void handle_backhaul_change(em_bus_event_t *evt);
     int publish_backhaul_status();
 
+    pthread_mutex_t m_fwdnld_identity_mutex = PTHREAD_MUTEX_INITIALIZER;
+    em_fwdnld_identity_t m_fwdnld_identity{};
+    bool m_fwdnld_identity_ready = false;
+
+    // Firmware service reservations and replay records belong to the Agent event thread.
+    // Never refresh a lease on a duplicate request. No allocation or radio state mutation.
+    using fwdnld_clock = std::chrono::steady_clock;
+    static constexpr auto fwdnld_service_lease = std::chrono::seconds(60);
+    static constexpr size_t fwdnld_replay_capacity = 16;
+    struct fwdnld_service_record_t {
+        em_fwdnld_service_message_t request{};
+        em_fwdnld_service_status_t status = em_fwdnld_service_status_t::internal_error;
+        bool has_path = false;
+        em_fwdnld_path_status_t path_status = em_fwdnld_path_status_t::invalid_metadata;
+        fwdnld_clock::time_point deadline{};
+        bool used = false;
+    };
+    std::array<fwdnld_service_record_t, fwdnld_replay_capacity> m_fwdnld_service_records{};
+
+    // Only one unexpired service can be accepted. Rejected replay entries
+    // never own a path, and the worker captures its own copy before dispatch.
+    em_fwdnld_path_request_t m_fwdnld_cached_path{};
+
+    void clear_fwdnld_record(fwdnld_service_record_t &record)
+    {
+        if (record.has_path)
+            m_fwdnld_cached_path = {};
+        record = {};
+    }
+
+    // At most one asynchronous local metadata/trigger worker. It owns a
+    // copy of the validated path; expiry of replay records cannot invalidate it.
+    std::atomic<bool> m_fwdnld_platform_active{false};
+    // The legacy backend provides no operation ID or atomic ownership API.
+    // Fail closed after a trigger attempt, even if RBUS reports an error.
+    std::atomic<bool> m_fwdnld_trigger_attempted{false};
+    std::thread m_fwdnld_platform_worker{};
+    std::atomic<bool> m_fwdnld_monitor_stop{false};
+    // Post-reboot monitor is independent of the platform RBUS worker. It never
+    // accesses the AL transport; only the manager thread sends F106 messages.
+    std::thread m_fwdnld_postboot_worker{};
+    std::atomic<bool> m_fwdnld_postboot_stop{false};
+    std::atomic<em_fwdnld_phase_t> m_fwdnld_postboot_phase{em_fwdnld_phase_t::unknown};
+    std::atomic<em_fwdnld_phase_t> m_fwdnld_postboot_sent{em_fwdnld_phase_t::unknown};
+    std::array<char, EM_FWDNLD_VERSION_MAX_LEN + 1> m_fwdnld_postboot_running{};
+    uint16_t m_fwdnld_postboot_mid = 0;
+    fwdnld_clock::time_point m_fwdnld_postboot_retry_at{};
+    void monitor_fwdnld_postboot();
+    void send_pending_fwdnld_postboot_notification();
+    // Worker publishes bits; manager owns peer and retry MID and publishes sent bits.
+    std::atomic<uint32_t> m_fwdnld_observed_phases{0};
+    std::atomic<bool> m_fwdnld_status_event_queued{false};
+    em_fwdnld_service_message_t m_fwdnld_notification_peer{};
+    std::atomic<uint32_t> m_fwdnld_sent_phases{0};
+    uint16_t m_fwdnld_notification_mid = 0;
+    fwdnld_clock::time_point m_fwdnld_retry_at{};
+    void queue_fwdnld_status_wakeup();
+    void publish_fwdnld_phase(em_fwdnld_phase_t phase);
+    void monitor_fwdnld_phases(wifi_bus_desc_t &desc, bus_handle_t &handle,
+        bool submitted);
+    void send_pending_fwdnld_notification();
+
+    void fill_fwdnld_device_info();
+    static bool read_fwdnld_file_value(const char *path, const char *key, char separator, char *out, size_t capacity);
+    void handle_fwdnld_service_request(const em_fwdnld_service_message_t &request);
+    em_t *get_fwdnld_peer_transport(const em_fwdnld_service_message_t &message);
+    void handle_fwdnld_path_request(const em_fwdnld_path_request_t &path);
+    void forward_fwdnld_platform_metadata(const em_fwdnld_path_request_t &path,
+        em_fwdnld_platform_mode_t mode);
 	
 	/**!
 	 * @brief Starts the completion process.
@@ -424,6 +497,8 @@ public:
     bus_handle_t m_bus_hdl;
     bool do_start_dpp_onboarding = false;
     bool do_regen_dpp_uri = false;
+    bool get_fwdnld_device_identity(em_fwdnld_identity_t &identity) override;
+
 	/**
 	 * @brief Are we onboarding via DPP over Ethernet?
 	 */
